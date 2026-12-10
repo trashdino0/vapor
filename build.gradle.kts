@@ -32,6 +32,12 @@ tasks.test {
     useJUnitPlatform()
 }
 
+tasks.processResources {
+    filesMatching("dev/vapor/version.properties") {
+        expand("version" to project.version)
+    }
+}
+
 tasks.shadowJar {
     archiveBaseName.set("vapor")
     archiveClassifier.set("")

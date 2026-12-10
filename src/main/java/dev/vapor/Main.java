@@ -4,10 +4,13 @@ import dev.vapor.config.VaporConfig;
 import dev.vapor.gui.VaporGui;
 
 import java.awt.GraphicsEnvironment;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Properties;
 
 /**
  * Vapor — Java obfuscator.
@@ -18,7 +21,8 @@ import java.util.List;
  */
 public final class Main {
 
-    public static final String VERSION = "0.5.0";
+    /** Read from the Gradle-expanded resource, so release bumps never leave a stale banner. */
+    public static final String VERSION = loadVersion();
 
     private Main() {
     }
@@ -122,6 +126,22 @@ public final class Main {
         return args[index];
     }
 
+    private static String loadVersion() {
+        try (InputStream in = Main.class.getResourceAsStream("/dev/vapor/version.properties")) {
+            if (in != null) {
+                Properties properties = new Properties();
+                properties.load(in);
+                String version = properties.getProperty("version");
+                if (version != null && !version.isBlank() && !version.contains("${")) {
+                    return version.trim();
+                }
+            }
+        } catch (IOException ignored) {
+            // Fall through to the development marker.
+        }
+        return "dev";
+    }
+
     private static void printHelp() {
         System.out.println("""
                 vapor — Java obfuscator
@@ -135,7 +155,7 @@ public final class Main {
                   -i, --input <jar>       input jar
                   -o, --output <jar>      output jar
                   -lib, --library <path>  library jar or class directory (repeatable)
-                  -config <file>          JSON config (defaults: full v3 pipeline, hardening on)
+                  -config <file>          JSON config (defaults: full v5 pipeline, hardening on)
                   -mapping <file>         write a ProGuard-style mapping file
                   -keep <glob>            keep class names matching the dotted glob (repeatable)
                   -g, --gui               launch the desktop GUI

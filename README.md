@@ -4,7 +4,8 @@ A general-purpose Java obfuscator with both a CLI and a desktop GUI. v1 shipped 
 **renaming** (classes / methods / fields), **string encryption** and **metadata hygiene**. v2 adds
 **hardening**: opaque predicates, dead-branch injection, integer/long constant obfuscation,
 control-flow noise and polymorphic string decryptors. v3 adds concat-recipe encryption,
-float/double constants and bounded control-flow flattening with entry-stack spilling. v5 adds
+float/double constants and bounded control-flow flattening with entry-stack spilling; v4 adds
+the desktop GUI on the same pipeline. v5 adds
 **hardening 2.0**: a per-class encoded string pool, `ConstantValue` string encryption, record
 component and annotation options, opaque entry splits for straight-line methods, and broader
 flattening. It also adds an opt-in **encrypted-class loader** (with CRC32 integrity headers) for
@@ -21,7 +22,7 @@ options:
   -i, --input <jar>       input jar
   -o, --output <jar>      output jar
   -lib, --library <path>  library jar or class directory (repeatable)
-  -config <file>          JSON config (defaults: full v3 pipeline, hardening on)
+  -config <file>          JSON config (defaults: full v5 pipeline, hardening on)
   -mapping <file>         write a ProGuard-style mapping file
   -keep <glob>            keep class names matching the dotted glob (repeatable)
   -g, --gui               launch the desktop GUI
@@ -58,10 +59,11 @@ library paths, keep-rule editing, per-transform switches, all string/hardening k
 load/save, a live pipeline log and a determinate progress bar with cooperative cancellation.
 
 The GUI calls the same `Obfuscator` core as the CLI, so output is byte-identical for the same
-input and config. It writes to temporary files beside the target and moves them into place only
-after a successful run: a failed or cancelled job never replaces an existing output jar. The
-`Cancel` button stops at the next safe point (between stages and while iterating classes); the
-partial temporary output is deleted.
+input and config. The core writes the jar and mapping to sibling temporary files and replaces the
+real targets only after the whole pipeline succeeds, so a failed or cancelled job never replaces
+an existing output. Paths are validated up front: input, output, mapping and library files must
+all be distinct (including existing symlinks/hard links). The `Cancel` button stops at the next
+safe point (between stages and while iterating classes); temporary output is deleted.
 
 ## What Vapor does
 
@@ -88,6 +90,23 @@ virtualizer prototype is available for selected methods (see `transformers.virtu
 leaves unsupported methods untouched. Still deferred: full arbitrary-bytecode virtualization,
 native/agent protections and anti-debugging. These are brittle and are not a substitute for
 server-side secrets.
+
+## Input compatibility
+
+Vapor refuses inputs that it cannot transform safely instead of writing a jar that looks fine
+but fails at runtime:
+
+- **Signed jars** are rejected. Obfuscation invalidates the signature; strip the signature files
+  or re-sign the output.
+- **Multi-release jars** (`META-INF/versions/**` class entries) are rejected. Versioned classes
+  would otherwise stay unobfuscated and could disagree with the renamed base classes.
+- **Nested/fat jars** such as Spring Boot `BOOT-INF/classes` or WAR `WEB-INF/classes` are
+  rejected. Unpack the outer archive first; a class entry whose path does not match its internal
+  class name is treated as an unsupported layout.
+- **Modular jars** (`module-info.class`) are accepted, but renaming is disabled and class
+  encryption is skipped until JPMS-aware renaming lands.
+- **Classes with native methods** are kept whole (class and members), because JNI binds to the
+  original class and method names.
 
 ## Config reference
 
@@ -135,7 +154,8 @@ Default: no config file → everything below at its default (all transforms on, 
   },
   "protection": {
     "encryptClasses": false,
-    "verifyIntegrity": true
+    "verifyIntegrity": true,
+    "loaderClass": "dev.vapor.rt.VaporLoader"
   }
 }
 ```
@@ -164,6 +184,7 @@ Default: no config file → everything below at its default (all transforms on, 
 | `hardening.virtualizeMaxInstructions` | Instruction cap for the int-only virtualizer (default `400`). |
 | `protection.encryptClasses` | Encrypt class entries and embed the bootstrap loader; requires a manifest `Main-Class`. Executable `java -jar` output only. |
 | `protection.verifyIntegrity` | Store/verify a CRC32 of each plaintext class (requires class encryption). |
+| `protection.loaderClass` | Dotted class name of the embedded bootstrap loader (default `dev.vapor.rt.VaporLoader`). The class and its self-references are renamed together. |
 
 ## Encrypted-class mode
 
@@ -179,9 +200,11 @@ encrypted entry. The loader verifies it before `defineClass`; a modified ciphert
 loader: this is a static-analysis barrier and tamper evidence, **not** cryptographic secrecy
 against a process dump.
 
-The mode intentionally skips libraries without a `Main-Class`, signed jars, multi-release jars,
-agents and modular jars. `java -cp protected.jar Main` does not use the loader; use `java -jar`.
-Do not distribute `mapping.txt` if names must stay hidden.
+The mode intentionally skips libraries without a `Main-Class`, agents and modular jars. Signed
+jars and multi-release jars are already rejected during input loading. `protection.loaderClass`
+can move the bootstrap loader to a custom dotted class name; the embedded class and all of its
+self-references are renamed together. `java -cp protected.jar Main` does not use the loader; use
+`java -jar`. Do not distribute `mapping.txt` if names must stay hidden.
 
 ## Keep rules — what is never renamed
 
@@ -192,6 +215,8 @@ whole key. Automatic anchors:
 - enum `values()` / `valueOf()` and `ACC_ENUM` constants;
 - `serialVersionUID` and serialization hooks (`writeObject`, `readObject`, `readObjectNoData`,
   `writeReplace`, `readResolve`) on `Serializable` classes;
+- classes declaring `ACC_NATIVE` methods (and all their members), because JNI resolves the
+  native symbol from the original class + method names;
 - record component fields and their accessors (component **names** are kept by default;
   `transformers.obfuscateRecords` renames the field, accessor and `RecordComponent` attribute together);
 - all methods of annotation types (annotation use-sites store element names as plain strings);
@@ -230,8 +255,8 @@ watermark field before renaming) show up under their generated names.
 - **Package structure is flattened** — renamed classes go to the root package.
 - **`module-info.class` disables renaming** (warning emitted): a modular jar's exports would
   otherwise lie about renamed packages.
-- Multi-release `META-INF/versions/**` class entries are passed through **unobfuscated**
-  (the base classes are obfuscated normally).
+- Multi-release `META-INF/versions/**` class entries, signed jars and nested/fat jars are
+  **rejected** with an actionable error rather than passed through in a half-obfuscated state.
 - Interface string decryptors are `public static` (private interface methods need class-file
   v53+); every decryptor is `ACC_SYNTHETIC`. Interfaces older than class-file v52 are promoted
   to v52 when a decryptor is injected (static interface methods need v52; the output targets
@@ -260,13 +285,16 @@ watermark field before renaming) show up under their generated names.
 ## Testing
 
 ```
-.\gradlew.bat test                                  # 56 unit/integration tests
+.\gradlew.bat test                                  # 65 unit/integration tests
 .\gradlew.bat gui                                   # launch the desktop UI from classes
 .\scripts\rig.ps1 -Sample hello                     # integration rig, Java 21 sample
 .\scripts\rig.ps1 -Sample legacy8                   # integration rig, Java 8 sample
 .\scripts\rig.ps1 -Sample hardening                 # integration rig, v2 hardening sample
 .\scripts\rig.ps1 -Sample hello -Build -SkipDecompile
 ```
+
+CI (`.github/workflows/ci.yml`) runs `build` on Ubuntu and Windows, the three integration rigs on
+Windows, and a CLI smoke test.
 
 The rig compiles a sample, runs the baseline, obfuscates, then verifies: **mapping sanity**
 (renamed class present/absent under the right paths), **plaintext markers** (per-sample
@@ -289,22 +317,29 @@ protected+virtualized Java 8 fixture) was also launched with the installed JDK 8
 (`-Xverify:all`, exit 0), confirming the loader and helper class-file v52 path. The new suites
 cover encrypted-jar determinism/tamper rejection, string pools and constant-value fields,
 record metadata, try/catch + constructor flattening, and the virtualizer (program encoding,
-differential execution, helper class-file version 52, and pipeline commit/load).
+differential execution, helper class-file version 52, and pipeline commit/load). Recent safety
+tests cover transactional output cleanup, path-alias rejection, signed/nested/multi-release jar
+rejection, custom loader class renaming, modular-jar protection skip and native-method anchors.
 
 ## Architecture
 
 ```
 dev.vapor
 ├── Main                     CLI + GUI launch, option parsing
-├── Obfuscator               shared CLI/GUI pipeline entry point
+├── Obfuscator               shared CLI/GUI pipeline entry point + transactional output
 ├── gui/VaporGui             Swing front-end: form, worker, log, progress, cancel
-│                            (watermark → rename → hygiene → strings → deadcode → flow → ints)
 ├── config/VaporConfig       Gson config model
-├── context/                 Context, JClass, JarEntry, SimpleHierarchy, LibraryLoader, JarIO
+├── context/                 Context, JClass, JarEntry, SimpleHierarchy, LibraryLoader
+├── file/                    JarIO (central-directory read, deterministic write),
+│                            OutputTransaction (temp files + atomic replace)
 ├── naming/                  Dictionary, Mappings, RemapperImpl, VaporClassRemapper
 ├── pipeline/                Pipeline, PipelineListener, JarLoad, JarWrite, ResourceFixups, MappingExport
+├── protect/                 ClassProtector (encrypted class entries + loader patching)
+├── rt/                      VaporLoader (embedded Java 8 bootstrap loader)
 ├── transform/impl/          Watermark, Renamer, MetadataHygiene, StringEncryptor,
-│                            DeadCode, FlowShuffle, IntObfuscation, Junk, OpaquePredicates
+│                            DeadCode, FlowShuffle, BlockSplit, FlowFlatten, Virtualize,
+│                            IntObfuscation, Junk, OpaquePredicates
+├── tree/                    JClass wrapper over ASM ClassNode
 └── util/                    Insns, Mix (deterministic mixing + xorshift32)
 ```
 

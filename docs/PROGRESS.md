@@ -24,6 +24,7 @@
 | v3.6 | Spilled entry stacks + verifier-accurate `NEW` tracking (0.3.2) | ✅ Done (2026-10-25) |
 | v4.0 | Desktop GUI + shared CLI/GUI runner (0.4.0) | ✅ Done (2026-10-25) |
 | v5.0 | Hardening 2.0 + encrypted-class loader + int VM (0.5.0) | ✅ Done (2026-10-25) |
+| P0 | Output safety, layout checks, JNI anchor, loader fixes | ✅ Done (2026-12-07) |
 
 **v1 is complete** — renaming + metadata hygiene + string encryption (+ watermark), rig-verified
 on Java 21 and Java 8 samples.
@@ -300,6 +301,24 @@ Artifacts for inspection: `%TEMP%\opencode\vapor-rig\hello-21\` and `...\legacy8
       delivered; NOTES v2 design/lessons)
 
 ## Log
+
+### 2026-12-07 — P0 output-safety pass
+- Core writes now go through `OutputTransaction`: jar and mapping are written beside the
+  target, then atomically moved into place. A failed/cancelled run deletes its temps and
+  leaves an existing output untouched.
+- `Obfuscator.run` validates input/output/mapping/libraries as distinct paths, including
+  existing symlink/hard-link aliases. This closes the `-mapping input.jar` data-loss hole.
+- `JarLoad` now fails fast on signed jars, multi-release class entries and nested/fat class
+  layouts (`BOOT-INF/classes`, `WEB-INF/classes`) instead of silently producing a broken or
+  half-obfuscated archive. Modular jars keep their existing "renaming disabled" warning.
+- `ClassProtector` modular detection now reads `module-info.class` from the resource map
+  (the previous class-map lookup could never match). A custom `protection.loaderClass` now
+  renames the embedded loader class and all its self-references, not just the jar entry path.
+- `Renamer` keeps classes that declare `ACC_NATIVE` methods (and their members), because JNI
+  binds to the original class/method names.
+- `Main.VERSION` is generated from Gradle via `version.properties`; help text says v5.
+- Tests: 65 total, adding transaction cleanup/alias rejection, signed/nested/multi-release
+  rejection, custom loader and modular-protection coverage, and native anchors.
 
 ### 2026-10-17 — Phase 0 complete
 - Environment: JDK 21.0.8 present; no system Gradle → downloaded the Gradle 9.8.1 distribution to

@@ -3,6 +3,8 @@ package dev.vapor.protect;
 import dev.vapor.Obfuscator;
 import dev.vapor.config.VaporConfig;
 import org.junit.jupiter.api.BeforeAll;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.tree.ClassNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -179,6 +181,36 @@ class ClassEncryptionAcceptanceTest {
 
         assertArrayEquals(Files.readAllBytes(protectedJar), Files.readAllBytes(secondRun),
                 "same input + same config (including seed) must be byte-identical");
+    }
+
+    @Test
+    void customLoaderClassIsRenamedConsistently() throws Exception {
+        Path customJar = tempDir.resolve("custom-loader.jar");
+        VaporConfig config = VaporConfig.defaults();
+        config.seed = SEED;
+        config.protection.encryptClasses = true;
+        config.protection.loaderClass = "custom.Boot";
+        Obfuscator.run(new Obfuscator.Request(inputJar, customJar, config, null, List.of(), null, null));
+
+        try (JarFile out = new JarFile(customJar.toFile())) {
+            Manifest manifest = out.getManifest();
+            assertNotNull(manifest, "protected jar has no manifest");
+            assertEquals("custom.Boot", manifest.getMainAttributes().getValue(Attributes.Name.MAIN_CLASS),
+                    "manifest Main-Class must point at the custom loader");
+            JarEntry loader = out.getJarEntry("custom/Boot.class");
+            assertNotNull(loader, "custom loader entry is missing");
+            ClassNode node = new ClassNode();
+            new ClassReader(readAll(out.getInputStream(loader))).accept(node, 0);
+            assertEquals("custom/Boot", node.name,
+                    "embedded loader class must be renamed, not just written under a new path");
+        }
+
+        RunResult original = runJar(inputJar, "alpha", "beta");
+        RunResult custom = runJar(customJar, "alpha", "beta");
+        assertEquals(original.exitCode(), custom.exitCode(),
+                "custom loader jar exit code differs; stderr:\n" + custom.stderr());
+        assertEquals(normalize(original.stdout()), normalize(custom.stdout()),
+                "custom loader jar stdout differs; stderr:\n" + custom.stderr());
     }
 
     @Test

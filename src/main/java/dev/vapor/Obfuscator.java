@@ -2,6 +2,7 @@ package dev.vapor;
 
 import dev.vapor.config.VaporConfig;
 import dev.vapor.context.Context;
+import dev.vapor.file.OutputTransaction;
 import dev.vapor.pipeline.Pipeline;
 import dev.vapor.pipeline.PipelineListener;
 import dev.vapor.pipeline.postprocess.JarWrite;
@@ -74,53 +75,89 @@ public final class Obfuscator {
         if (!Files.isRegularFile(input)) {
             throw new IllegalArgumentException("input jar not found: " + input);
         }
-        if (Files.isDirectory(output)) {
-            throw new IllegalArgumentException("output is a directory: " + output);
-        }
         Path absoluteInput = input.toAbsolutePath().normalize();
         Path absoluteOutput = output.toAbsolutePath().normalize();
-        if (absoluteInput.equals(absoluteOutput)) {
-            throw new IllegalArgumentException("input and output must be different files");
+        Path absoluteMapping = mapping == null ? null : mapping.toAbsolutePath().normalize();
+        List<Path> absoluteLibraries = libraries.stream()
+                .map(path -> path.toAbsolutePath().normalize())
+                .toList();
+
+        if (Files.isDirectory(absoluteOutput)) {
+            throw new IllegalArgumentException("output is a directory: " + output);
         }
-        if (mapping != null) {
-            if (Files.isDirectory(mapping)) {
-                throw new IllegalArgumentException("mapping path is a directory: " + mapping);
-            }
-            if (mapping.toAbsolutePath().normalize().equals(absoluteOutput)) {
-                throw new IllegalArgumentException("mapping and output must be different files");
-            }
+        if (absoluteMapping != null && Files.isDirectory(absoluteMapping)) {
+            throw new IllegalArgumentException("mapping path is a directory: " + mapping);
         }
-        for (Path library : libraries) {
+        requireDifferent("input", absoluteInput, "output", absoluteOutput);
+        if (absoluteMapping != null) {
+            requireDifferent("mapping", absoluteMapping, "input", absoluteInput);
+            requireDifferent("mapping", absoluteMapping, "output", absoluteOutput);
+        }
+        for (Path library : absoluteLibraries) {
             if (!Files.exists(library)) {
                 throw new IllegalArgumentException("library not found: " + library);
+            }
+            requireDifferent("output", absoluteOutput, "library", library);
+            if (absoluteMapping != null) {
+                requireDifferent("mapping", absoluteMapping, "library", library);
             }
         }
 
         long start = System.nanoTime();
         Virtualize virtualize = new Virtualize(config);
-        try (Context context = new Context(input, output, libraries, cancelled)) {
-            new Pipeline()
-                    .preprocess(new JarLoad(input))
-                    .transformer(new Watermark(config))
-                    .transformer(new Renamer(config))
-                    .transformer(new MetadataHygiene(config))
-                    .transformer(new StringEncryptor(config))
-                    .transformer(virtualize)
-                    .transformer(new DeadCode(config))
-                    .transformer(new FlowShuffle(config))
-                    .transformer(new BlockSplit(config))
-                    .transformer(new FlowFlatten(config))
-                    .transformer(new Virtualize.Commit(virtualize))
-                    .transformer(new IntObfuscation(config))
-                    .postprocess(new ResourceFixups())
-                    .postprocess(new MappingExport(mapping))
-                    .postprocess(new JarWrite(output, config))
-                    .run(context, listener);
+        // Every pass writes to a sibling temp file. The real targets are only
+        // replaced after the entire pipeline succeeds, so a failure/cancel never
+        // truncates an existing jar or leaves a half-written mapping behind.
+        try (OutputTransaction outputTx = OutputTransaction.create(absoluteOutput, "out");
+             OutputTransaction mappingTx = absoluteMapping == null
+                     ? null
+                     : OutputTransaction.create(absoluteMapping, "map")) {
+            try (Context context = new Context(absoluteInput, absoluteOutput, absoluteLibraries, cancelled)) {
+                new Pipeline()
+                        .preprocess(new JarLoad(absoluteInput))
+                        .transformer(new Watermark(config))
+                        .transformer(new Renamer(config))
+                        .transformer(new MetadataHygiene(config))
+                        .transformer(new StringEncryptor(config))
+                        .transformer(virtualize)
+                        .transformer(new DeadCode(config))
+                        .transformer(new FlowShuffle(config))
+                        .transformer(new BlockSplit(config))
+                        .transformer(new FlowFlatten(config))
+                        .transformer(new Virtualize.Commit(virtualize))
+                        .transformer(new IntObfuscation(config))
+                        .postprocess(new ResourceFixups())
+                        .postprocess(new MappingExport(mappingTx == null ? null : mappingTx.temp()))
+                        .postprocess(new JarWrite(outputTx.temp(), config))
+                        .run(context, listener);
 
-            int classCount = context.classes().size();
-            int resourceCount = context.entries().size() - classCount;
-            double millis = (System.nanoTime() - start) / 1_000_000.0;
-            return new Result(classCount, resourceCount, Files.size(input), Files.size(output), millis);
+                int classCount = context.classes().size();
+                int resourceCount = context.entries().size() - classCount;
+                outputTx.commit();
+                if (mappingTx != null) {
+                    mappingTx.commit();
+                }
+                double millis = (System.nanoTime() - start) / 1_000_000.0;
+                return new Result(classCount, resourceCount, Files.size(absoluteInput),
+                        Files.size(absoluteOutput), millis);
+            }
+        }
+    }
+
+    /** Reject aliases, including existing files reached through a symlink or hard link. */
+    private static void requireDifferent(String firstName, Path first,
+                                         String secondName, Path second) {
+        if (first.equals(second) || sameFile(first, second)) {
+            throw new IllegalArgumentException(
+                    firstName + " and " + secondName + " must be different files: " + first);
+        }
+    }
+
+    private static boolean sameFile(Path first, Path second) {
+        try {
+            return Files.exists(first) && Files.exists(second) && Files.isSameFile(first, second);
+        } catch (Exception e) {
+            return false;
         }
     }
 }

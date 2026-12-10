@@ -8,6 +8,8 @@ import dev.vapor.util.Mix;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.commons.ClassRemapper;
+import org.objectweb.asm.commons.Remapper;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldNode;
@@ -38,6 +40,7 @@ public final class ClassProtector {
     private static final long KEY_PLACEHOLDER = 0x1122334455667788L;
     private static final String MAIN_PLACEHOLDER = "__VAPOR_MAIN__";
     private static final String DEFAULT_LOADER = "dev.vapor.rt.VaporLoader";
+    private static final String DEFAULT_LOADER_INTERNAL = DEFAULT_LOADER.replace('.', '/');
 
     private ClassProtector() {
     }
@@ -77,7 +80,7 @@ public final class ClassProtector {
                 return null;
             }
         }
-        if (context.getClass("module-info") != null) {
+        if (context.resource("module-info.class") != null) {
             warn("skipped class encryption: modular jars are not supported yet");
             return null;
         }
@@ -103,7 +106,7 @@ public final class ClassProtector {
         long key = deriveKey(config.seed);
         boolean verifyIntegrity = config.protection.verifyIntegrity;
         byte[] loader = loadLoaderBytes();
-        loader = patchLoader(loader, main, key);
+        loader = patchLoader(loader, loaderInternal, main, key);
         byte[] manifestBytes = patchManifest(manifest, loaderDotted, main);
         System.out.println("[protect] encrypted classes, main=" + main + ", loader=" + loaderDotted);
         return new Plan(loaderInternal, loaderDotted, main, key, loader, manifestBytes, verifyIntegrity);
@@ -137,9 +140,24 @@ public final class ClassProtector {
         return out;
     }
 
-    private static byte[] patchLoader(byte[] source, String main, long key) {
+    private static byte[] patchLoader(byte[] source, String loaderInternal, String main, long key) {
         ClassNode node = new ClassNode();
-        new ClassReader(source).accept(node, 0);
+        ClassReader reader = new ClassReader(source);
+        if (DEFAULT_LOADER_INTERNAL.equals(loaderInternal)) {
+            reader.accept(node, 0);
+        } else {
+            // The embedded loader is normally dev.vapor.rt.VaporLoader. A custom
+            // protection.loaderClass must rename the class and every self-reference
+            // (the class literal, its constructor call, descriptors, ...), not just
+            // the jar entry path.
+            Remapper remapper = new Remapper(Opcodes.ASM9) {
+                @Override
+                public String map(String internalName) {
+                    return DEFAULT_LOADER_INTERNAL.equals(internalName) ? loaderInternal : internalName;
+                }
+            };
+            reader.accept(new ClassRemapper(node, remapper), 0);
+        }
         boolean mainPatched = false;
         boolean keyPatched = false;
         for (int i = 0; i < node.methods.size(); i++) {

@@ -169,11 +169,18 @@ public final class Renamer extends Transformer {
             boolean isEnum = (node.access & Opcodes.ACC_ENUM) != 0;
             boolean isAnnotation = (node.access & Opcodes.ACC_ANNOTATION) != 0;
             boolean isSerializable = isSerializable(context, clazz);
+            boolean hasNative = false;
             for (MethodNode method : node.methods) {
                 if (method.name.startsWith("<")) {
                     continue;   // constructors / static initializers are never renamed
                 }
                 String methodKey = key(method);
+                if ((method.access & Opcodes.ACC_NATIVE) != 0) {
+                    // JNI resolves native methods by class + method name. Keeping the
+                    // method alone is not enough: the binding also encodes the class.
+                    anchoredMethodKeys.add(methodKey);
+                    hasNative = true;
+                }
                 if (isEnum && (isEnumValuesOrValueOf(clazz, method))) {
                     anchoredMethodKeys.add(methodKey);
                 }
@@ -197,6 +204,19 @@ public final class Renamer extends Transformer {
             }
             if (isSerializable) {
                 anchoredFieldKeys.add("serialVersionUIDJ");   // ObjectStreamClass looks the field up by name
+            }
+            if (hasNative) {
+                // A native library binds to the original class and member names.
+                // Keeping the whole class is conservative but preserves JNI lookup.
+                keptClasses.add(node.name);
+                for (MethodNode method : node.methods) {
+                    anchoredMethodKeys.add(key(method));
+                }
+                for (FieldNode field : node.fields) {
+                    anchoredFieldKeys.add(key(field));
+                }
+                System.err.println("  warn: keeping class with native methods: "
+                        + node.name.replace('/', '.'));
             }
             if (clazz.isRecord() && !obfuscateRecordComponents) {
                 // Preserve record component names unless the user explicitly opts in;

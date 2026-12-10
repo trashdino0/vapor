@@ -1,5 +1,6 @@
 package dev.vapor.naming;
 
+import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.commons.Remapper;
 
 /**
@@ -20,6 +21,7 @@ public final class RemapperImpl extends Remapper {
     private final Mappings mappings;
 
     public RemapperImpl(Mappings mappings) {
+        super(Opcodes.ASM9);
         this.mappings = mappings;
     }
 

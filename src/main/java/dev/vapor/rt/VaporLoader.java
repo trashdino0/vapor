@@ -79,7 +79,7 @@ public final class VaporLoader extends ClassLoader {
         return name.startsWith("java.") || name.startsWith("javax.")
                 || name.startsWith("jdk.") || name.startsWith("sun.")
                 || name.startsWith("com.sun.")
-                || name.equals("dev.vapor.rt.VaporLoader");
+                || name.equals(VaporLoader.class.getName());
     }
 
     @Override
